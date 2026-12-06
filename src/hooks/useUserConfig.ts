@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
-import { doc, onSnapshot, setDoc } from "firebase/firestore";
+import { doc, onSnapshot, setDoc, Timestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 
@@ -14,6 +14,10 @@ export interface Segment {
 export interface UserConfig {
   segmentsEnabled: boolean;
   segments: Segment[];
+  /** Saldo real del fondo fuera de la app (ej. Cajitas Nu), capturado a mano. */
+  saldoRealNu?: number;
+  /** Momento de la última captura del saldo real. */
+  fechaSaldoRealNu?: Timestamp | null;
 }
 
 export const DEFAULT_SEGMENTS: Segment[] = [
@@ -65,12 +69,16 @@ export function useUserConfig() {
           setConfig({
             segmentsEnabled: data.segmentsEnabled ?? false,
             segments: data.segments ?? DEFAULT_SEGMENTS,
+            saldoRealNu: data.saldoRealNu,
+            fechaSaldoRealNu: data.fechaSaldoRealNu ?? null,
           });
         } else {
           // Si no existe, dejamos los valores por defecto
           setConfig({
             segmentsEnabled: false,
             segments: DEFAULT_SEGMENTS,
+            saldoRealNu: undefined,
+            fechaSaldoRealNu: null,
           });
         }
         setLoading(false);
