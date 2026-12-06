@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import { useAuth } from "@/context/AuthContext";
 import { db } from "@/lib/firebase";
@@ -14,7 +14,8 @@ import {
   doc, 
   Timestamp, 
   where, 
-  updateDoc 
+  updateDoc,
+  getDocs
 } from "firebase/firestore";
 import { 
   PiggyBank, 
@@ -31,13 +32,20 @@ import {
   ArrowUpCircle, 
   ArrowDownCircle, 
   Trash2, 
-  ChevronRight, 
+  ChevronRight,
+  ChevronLeft,
   Info, 
   Sparkles,
-  DollarSign
+  DollarSign,
+  Scale,
+  Link2,
+  AlertTriangle
 } from "lucide-react";
 import BottomDrawer from "@/components/BottomDrawer";
 import Navbar from "@/components/Navbar";
+import { getQuincenaRange, getNextQuincena, getPreviousQuincena, QuincenaRange } from "@/lib/dateUtils";
+import { useUserConfig } from "@/hooks/useUserConfig";
+import type { PrestamoVinculo } from "@/lib/cortesQuincena";
 import Link from "next/link";
 
 interface AhorroMovimiento {
@@ -68,16 +76,38 @@ interface PrestamoPago {
   fecha: Timestamp;
   nota?: string;
   userId: string;
+  /** Origen del abono: cierre de quincena, manual o ingreso quincenal. */
+  origen?: "cierre_quincena" | "manual" | "ingreso";
+  /** Movimiento de quincena que originó este abono (si aplica). */
+  movimientoId?: string | null;
+}
+
+/** Movimiento de quincena con vínculo al fondo (para la vista de cuadre). */
+interface MovimientoVinculado {
+  id: string;
+  nombre: string;
+  monto: number;
+  tipo: "ingreso" | "egreso";
+  fecha: Timestamp;
+  userId: string;
+  prestamoId?: string;
+  prestamoVinculo?: PrestamoVinculo;
+  agrupadorId?: string;
 }
 
 export default function AhorrosPage() {
   const { user } = useAuth();
-  const [activeTab, setActiveTab] = useState<"prestamos" | "base" | "proyecciones">("prestamos");
+  const { config, updateConfig } = useUserConfig();
+  const [activeTab, setActiveTab] = useState<"prestamos" | "base" | "proyecciones" | "cuadre">("prestamos");
 
   // Estado Firestore
   const [ahorroMovs, setAhorroMovs] = useState<AhorroMovimiento[]>([]);
   const [prestamos, setPrestamos] = useState<Prestamo[]>([]);
   const [prestamoPagos, setPrestamoPagos] = useState<PrestamoPago[]>([]);
+  // Movimientos de quincena vinculados al fondo (para el cuadre)
+  const [movimientosVinculados, setMovimientosVinculados] = useState<MovimientoVinculado[]>([]);
+  // Abonos aplicados por cierres de quincena (para saber qué ya se aplicó)
+  const [pagosCierre, setPagosCierre] = useState<PrestamoPago[]>([]);
 
   // Drawers
   const [isAhorroDrawerOpen, setIsAhorroDrawerOpen] = useState(false);
@@ -86,8 +116,18 @@ export default function AhorrosPage() {
 
   // Forms
   const [nuevoAhorro, setNuevoAhorro] = useState({ monto: "", concepto: "", tipo: "deposito" as "deposito" | "retiro" });
-  const [nuevoPrestamo, setNuevoPrestamo] = useState({ deudor: "", monto: "", fechaEstimada: "", notas: "" });
+  const [nuevoPrestamo, setNuevoPrestamo] = useState({ deudor: "", monto: "", fechaEstimada: "", notas: "", quincenaRecuperacion: "" as "" | "actual" | "siguiente" });
   const [nuevoAbono, setNuevoAbono] = useState({ prestamoId: "", monto: "", nota: "", registrarComoIngreso: true });
+
+  // Cuadre
+  const [cuadreRango, setCuadreRango] = useState<QuincenaRange>(() => getQuincenaRange(new Date()));
+  const [movimientosRango, setMovimientosRango] = useState<MovimientoVinculado[]>([]);
+  const [isLoadingRango, setIsLoadingRango] = useState(false);
+  const [saldoRealNuInput, setSaldoRealNuInput] = useState<string | null>(null);
+  const [isSavingSaldo, setIsSavingSaldo] = useState(false);
+
+  const quincenaActual = useMemo(() => getQuincenaRange(new Date()), []);
+  const quincenaSiguiente = useMemo(() => getNextQuincena(quincenaActual), [quincenaActual]);
 
   const [selectedPrestamoDetail, setSelectedPrestamoDetail] = useState<Prestamo | null>(null);
 
@@ -126,10 +166,32 @@ export default function AhorrosPage() {
       setPrestamoPagos(snap.docs.map(d => ({ id: d.id, ...d.data() })) as PrestamoPago[]);
     });
 
+    // Suscripción Movimientos de quincena vinculados al fondo (para el cuadre)
+    const qVinc = query(
+      collection(db, "movimientos"),
+      where("userId", "==", user.uid),
+      where("prestamoVinculo", "in", ["origen", "pago_programado", "abono"])
+    );
+    const unsubVinc = onSnapshot(qVinc, (snap) => {
+      setMovimientosVinculados(snap.docs.map(d => ({ id: d.id, ...d.data() })) as MovimientoVinculado[]);
+    });
+
+    // Suscripción Abonos aplicados por cierres de quincena
+    const qCierre = query(
+      collection(db, "prestamo_pagos"),
+      where("userId", "==", user.uid),
+      where("origen", "==", "cierre_quincena")
+    );
+    const unsubCierre = onSnapshot(qCierre, (snap) => {
+      setPagosCierre(snap.docs.map(d => ({ id: d.id, ...d.data() })) as PrestamoPago[]);
+    });
+
     return () => {
       unsubAhorro();
       unsubPrestamos();
       unsubPagos();
+      unsubVinc();
+      unsubCierre();
     };
   }, [user]);
 
@@ -156,6 +218,138 @@ export default function AhorrosPage() {
     if (ahorroBaseTotal <= 0) return 0;
     return Math.min(100, Math.max(0, (prestamosPendientesTotal / ahorroBaseTotal) * 100));
   }, [ahorroBaseTotal, prestamosPendientesTotal]);
+
+  // ---- Cuadre fondo vs Nu ----
+  // Pagos programados (egresos con vínculo "pago_programado") y cuáles ya se
+  // aplicaron en un cierre (tienen un prestamo_pagos con su movimientoId).
+  const pagosProgramados = useMemo(
+    () => movimientosVinculados.filter(m => m.prestamoVinculo === "pago_programado"),
+    [movimientosVinculados]
+  );
+  const idsAplicados = useMemo(
+    () => new Set(pagosCierre.filter(p => p.movimientoId).map(p => p.movimientoId as string)),
+    [pagosCierre]
+  );
+  const pagosProgramadosPendientes = useMemo(
+    () => pagosProgramados
+      .filter(m => !idsAplicados.has(m.id))
+      .sort((a, b) => a.fecha.toMillis() - b.fecha.toMillis()),
+    [pagosProgramados, idsAplicados]
+  );
+  // Egresos del rango cargado que aún no tienen vínculo (herramienta retroactiva).
+  const sinVinculoRango = useMemo(
+    () => movimientosRango.filter(m => m.tipo === "egreso" && !m.prestamoVinculo),
+    [movimientosRango]
+  );
+  // Huérfanos: préstamos activos sin ningún pago programado pendiente.
+  const prestamosSinPagoProgramado = useMemo(
+    () => prestamosActivos.filter(p => !pagosProgramadosPendientes.some(m => m.prestamoId === p.id)),
+    [prestamosActivos, pagosProgramadosPendientes]
+  );
+  // Préstamos con fecha estimada vencida y saldo pendiente.
+  // "ahora" se captura una vez (lazy initializer) para no llamar a Date.now
+  // dentro del render, que el compilador marca como impuro.
+  const [ahora] = useState(() => Date.now());
+  const prestamosVencidos = useMemo(
+    () => prestamosActivos.filter(p =>
+      p.fechaEstimadaPago &&
+      p.fechaEstimadaPago.toDate().getTime() < ahora &&
+      (p.montoOriginal - p.montoPagado) > 0
+    ),
+    [prestamosActivos, ahora]
+  );
+  // Pagos programados cuyo préstamo ya está pagado o fue eliminado.
+  const pagosHuerfanos = useMemo(
+    () => pagosProgramados.filter(m => {
+      const p = prestamos.find(pr => pr.id === m.prestamoId);
+      return !p || p.estado === "pagado";
+    }),
+    [pagosProgramados, prestamos]
+  );
+  // Brecha entre el disponible del fondo y el saldo real capturado en Nu.
+  const brechaNu = config.saldoRealNu !== undefined ? ahorroDisponible - config.saldoRealNu : null;
+
+  // Carga los movimientos de un rango para la herramienta de vinculación retroactiva.
+  const cargarMovimientosRango = useCallback(async (rango: QuincenaRange) => {
+    if (!user) return;
+    setIsLoadingRango(true);
+    try {
+      const snap = await getDocs(query(
+        collection(db, "movimientos"),
+        where("userId", "==", user.uid),
+        where("fecha", ">=", Timestamp.fromDate(rango.start)),
+        where("fecha", "<=", Timestamp.fromDate(rango.end)),
+        orderBy("fecha", "desc")
+      ));
+      setMovimientosRango(snap.docs.map(d => ({ id: d.id, ...d.data() })) as MovimientoVinculado[]);
+    } catch (err) {
+      console.error("Error al cargar movimientos del rango", err);
+    } finally {
+      setIsLoadingRango(false);
+    }
+  }, [user]);
+
+  // El rango se carga bajo demanda (al abrir la pestaña o al navegar),
+  // no con un efecto, para no encadenar renders.
+  const cargarCuadre = useCallback((rango: QuincenaRange) => {
+    setCuadreRango(rango);
+    cargarMovimientosRango(rango);
+  }, [cargarMovimientosRango]);
+
+  // Valor del campo de saldo real: lo que el usuario teclea, o el último
+  // valor guardado en la configuración si aún no teclea nada.
+  const saldoInputValue = saldoRealNuInput ?? (config.saldoRealNu !== undefined ? config.saldoRealNu.toString() : "");
+
+  const handleGuardarSaldoReal = async () => {
+    if (!user) return;
+    const valor = parseFloat(saldoInputValue);
+    if (isNaN(valor)) {
+      alert("Captura un monto válido para el saldo real.");
+      return;
+    }
+    setIsSavingSaldo(true);
+    try {
+      await updateConfig({ saldoRealNu: valor, fechaSaldoRealNu: Timestamp.now() });
+    } catch (err) {
+      console.error("Error al guardar el saldo real", err);
+      alert("Hubo un error al guardar el saldo.");
+    } finally {
+      setIsSavingSaldo(false);
+    }
+  };
+
+  // Vinculación retroactiva de un egreso sin vínculo: como origen (crea el
+  // préstamo) o como pago programado de un préstamo existente.
+  const handleVincularRetro = async (mov: MovimientoVinculado, valor: string) => {
+    if (!user || !valor) return;
+    try {
+      if (valor === "__nuevo__") {
+        const prestamoRef = await addDoc(collection(db, "prestamos"), {
+          userId: user.uid,
+          deudor: mov.nombre.trim(),
+          montoOriginal: mov.monto,
+          montoPagado: 0,
+          estado: "pendiente",
+          fechaPrestamo: mov.fecha,
+          fechaEstimadaPago: null,
+          notas: `Creado desde gasto de quincena: ${mov.nombre.trim()}`,
+        });
+        await updateDoc(doc(db, "movimientos", mov.id), {
+          prestamoId: prestamoRef.id,
+          prestamoVinculo: "origen",
+        });
+      } else {
+        await updateDoc(doc(db, "movimientos", mov.id), {
+          prestamoId: valor,
+          prestamoVinculo: "pago_programado",
+        });
+      }
+      await cargarMovimientosRango(cuadreRango);
+    } catch (err) {
+      console.error("Error al vincular movimiento", err);
+      alert("Hubo un error al vincular el movimiento.");
+    }
+  };
 
   // Handlers para Ahorro Base
   const handleSaveAhorro = async (e: React.FormEvent) => {
@@ -194,11 +388,19 @@ export default function AhorrosPage() {
     if (!user || !nuevoPrestamo.deudor || !nuevoPrestamo.monto) return;
     setIsSubmitting(true);
     try {
-      const fechaEst = nuevoPrestamo.fechaEstimada 
-        ? Timestamp.fromDate(new Date(nuevoPrestamo.fechaEstimada + "T12:00:00")) 
-        : null;
+      // Quincena en la que se planea recuperar el préstamo (opcional).
+      const rangoDestino = nuevoPrestamo.quincenaRecuperacion === "actual"
+        ? quincenaActual
+        : nuevoPrestamo.quincenaRecuperacion === "siguiente"
+          ? quincenaSiguiente
+          : null;
+      const fechaEst = nuevoPrestamo.fechaEstimada
+        ? Timestamp.fromDate(new Date(nuevoPrestamo.fechaEstimada + "T12:00:00"))
+        : rangoDestino
+          ? Timestamp.fromDate(rangoDestino.start)
+          : null;
 
-      await addDoc(collection(db, "prestamos"), {
+      const prestamoRef = await addDoc(collection(db, "prestamos"), {
         userId: user.uid,
         deudor: nuevoPrestamo.deudor.trim(),
         montoOriginal: parseFloat(nuevoPrestamo.monto),
@@ -209,7 +411,24 @@ export default function AhorrosPage() {
         notas: nuevoPrestamo.notas.trim() || null
       });
 
-      setNuevoPrestamo({ deudor: "", monto: "", fechaEstimada: "", notas: "" });
+      // Si se eligió quincena de recuperación, se crea el egreso programado
+      // en esa quincena. No se crea abono: eso pasa al cerrar la quincena.
+      // Sin agrupador automático: la etiqueta es libre del usuario.
+      if (rangoDestino) {
+        await addDoc(collection(db, "movimientos"), {
+          userId: user.uid,
+          nombre: nuevoPrestamo.deudor.trim(),
+          monto: parseFloat(nuevoPrestamo.monto),
+          tipo: "egreso",
+          fecha: Timestamp.fromDate(rangoDestino.start),
+          prestamoId: prestamoRef.id,
+          prestamoVinculo: "pago_programado",
+          agrupadorId: null,
+          segmentoId: null
+        });
+      }
+
+      setNuevoPrestamo({ deudor: "", monto: "", fechaEstimada: "", notas: "", quincenaRecuperacion: "" });
       setIsPrestamoDrawerOpen(false);
     } catch (err) {
       console.error("Error al registrar préstamo:", err);
@@ -228,28 +447,32 @@ export default function AhorrosPage() {
       const targetPrestamo = prestamos.find(p => p.id === nuevoAbono.prestamoId);
       if (!targetPrestamo) return;
 
-      // 1. Guardar pago de préstamo
-      const abonoRef = await addDoc(collection(db, "prestamo_pagos"), {
-        userId: user.uid,
-        prestamoId: nuevoAbono.prestamoId,
-        monto: montoAbono,
-        fecha: Timestamp.now(),
-        nota: nuevoAbono.nota.trim() || `Abono de ${targetPrestamo.deudor}`
-      });
-
-      // 2. Si el usuario eligió registrar como ingreso en quincena actual
+      // 1. Si el usuario eligió registrar como ingreso en quincena actual
+      let movimientoRef = null;
       if (nuevoAbono.registrarComoIngreso) {
-        await addDoc(collection(db, "movimientos"), {
+        movimientoRef = await addDoc(collection(db, "movimientos"), {
           userId: user.uid,
           nombre: `Pago préstamo: ${targetPrestamo.deudor}`,
           monto: montoAbono,
           tipo: "ingreso",
           fecha: Timestamp.now(),
           prestamoId: targetPrestamo.id,
+          prestamoVinculo: "abono",
           agrupadorId: null,
           segmentoId: null
         });
       }
+
+      // 2. Guardar pago de préstamo
+      await addDoc(collection(db, "prestamo_pagos"), {
+        userId: user.uid,
+        prestamoId: nuevoAbono.prestamoId,
+        monto: montoAbono,
+        fecha: Timestamp.now(),
+        nota: nuevoAbono.nota.trim() || `Abono de ${targetPrestamo.deudor}`,
+        movimientoId: movimientoRef ? movimientoRef.id : null,
+        origen: "manual",
+      });
 
       // 3. Actualizar préstamo (montoPagado y estado)
       const nuevoMontoPagado = targetPrestamo.montoPagado + montoAbono;
@@ -430,6 +653,14 @@ export default function AhorrosPage() {
               }`}
             >
               Proyecciones
+            </button>
+            <button
+              onClick={() => { setActiveTab("cuadre"); cargarMovimientosRango(cuadreRango); }}
+              className={`flex-1 py-3 rounded-xl font-black text-xs transition-all ${
+                activeTab === "cuadre" ? "bg-white text-nu-purple shadow-sm" : "text-slate-500"
+              }`}
+            >
+              Cuadre
             </button>
           </div>
 
@@ -733,6 +964,227 @@ export default function AhorrosPage() {
             </section>
           )}
 
+          {/* Tab 4: Cuadre fondo vs Nu */}
+          {activeTab === "cuadre" && (
+            <section className="space-y-6">
+              {/* Saldo real vs disponible */}
+              <div className="bg-white border border-slate-100 p-6 rounded-[2.5rem] shadow-sm space-y-4">
+                <h3 className="text-xs font-black uppercase tracking-widest text-slate-400 flex items-center gap-2">
+                  <Scale className="w-4 h-4 text-nu-purple" />
+                  Cuadre con Nu
+                </h3>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                    <span className="text-[9px] font-black uppercase tracking-widest text-slate-400 block mb-1">
+                      Disponible del fondo
+                    </span>
+                    <p className="text-xl font-black text-slate-800">
+                      ${ahorroDisponible.toLocaleString('es-ES', { minimumFractionDigits: 2 })}
+                    </p>
+                  </div>
+                  <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                    <span className="text-[9px] font-black uppercase tracking-widest text-slate-400 block mb-1">
+                      Saldo real en Nu
+                    </span>
+                    <p className="text-xl font-black text-slate-800">
+                      {config.saldoRealNu !== undefined
+                        ? `$${config.saldoRealNu.toLocaleString('es-ES', { minimumFractionDigits: 2 })}`
+                        : "Sin capturar"}
+                    </p>
+                    {config.fechaSaldoRealNu && (
+                      <span className="text-[10px] text-slate-400 font-bold">
+                        Capturado el {config.fechaSaldoRealNu.toDate().toLocaleDateString('es-ES', { day: '2-digit', month: 'short' })}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex gap-2">
+                  <div className="relative flex-1">
+                    <span className="absolute left-5 top-1/2 -translate-y-1/2 font-black text-slate-300 text-lg">$</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      placeholder="Saldo real en Nu"
+                      className="w-full bg-slate-50 border-2 border-transparent rounded-2xl pl-10 pr-4 py-4 focus:border-nu-purple focus:bg-white outline-none transition-all font-black text-slate-800"
+                      value={saldoInputValue}
+                      onChange={(e) => setSaldoRealNuInput(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    onClick={handleGuardarSaldoReal}
+                    disabled={isSavingSaldo}
+                    className="px-5 bg-nu-purple text-white font-black rounded-2xl shadow-md active:scale-95 transition-transform disabled:opacity-50"
+                  >
+                    {isSavingSaldo ? <Loader2 className="w-5 h-5 animate-spin" /> : "Guardar"}
+                  </button>
+                </div>
+
+                {brechaNu !== null && (
+                  <div className={`p-4 rounded-2xl border text-sm font-bold ${Math.abs(brechaNu) < 1 ? "bg-emerald-50 border-emerald-100 text-emerald-800" : "bg-amber-50 border-amber-100 text-amber-800"}`}>
+                    Brecha: ${brechaNu.toLocaleString('es-ES', { minimumFractionDigits: 2 })} · {Math.abs(brechaNu) < 1 ? "El fondo cuadra con Nu." : "Hay diferencia: revisa los pendientes de abajo."}
+                  </div>
+                )}
+              </div>
+
+              {/* Huérfanos */}
+              <div className="bg-white border border-slate-100 p-6 rounded-[2.5rem] shadow-sm space-y-5">
+                <h3 className="text-xs font-black uppercase tracking-widest text-slate-400 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-500" />
+                  Por revisar
+                </h3>
+
+                <div className="space-y-2">
+                  <h4 className="text-[10px] font-black uppercase tracking-widest text-slate-400">
+                    Préstamos sin pago programado ({prestamosSinPagoProgramado.length})
+                  </h4>
+                  {prestamosSinPagoProgramado.length === 0 ? (
+                    <p className="text-xs text-emerald-600 font-bold">✓ Todos los préstamos tienen pago programado.</p>
+                  ) : prestamosSinPagoProgramado.map(p => (
+                    <div key={p.id} className="flex justify-between items-center bg-slate-50 border border-slate-100 p-3.5 rounded-2xl">
+                      <span className="font-bold text-slate-800 text-sm">{p.deudor}</span>
+                      <span className="font-black text-amber-600 text-sm">
+                        Pend: ${(p.montoOriginal - p.montoPagado).toLocaleString('es-ES', { minimumFractionDigits: 2 })}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-2">
+                  <h4 className="text-[10px] font-black uppercase tracking-widest text-slate-400">
+                    Préstamos con fecha vencida ({prestamosVencidos.length})
+                  </h4>
+                  {prestamosVencidos.length === 0 ? (
+                    <p className="text-xs text-emerald-600 font-bold">✓ Ningún préstamo vencido.</p>
+                  ) : prestamosVencidos.map(p => (
+                    <div key={p.id} className="flex justify-between items-center bg-red-50 border border-red-100 p-3.5 rounded-2xl">
+                      <div>
+                        <span className="font-bold text-slate-800 text-sm block">{p.deudor}</span>
+                        <span className="text-[10px] text-slate-400 font-bold">
+                          Venció el {p.fechaEstimadaPago?.toDate().toLocaleDateString('es-ES', { day: '2-digit', month: 'short' })}
+                        </span>
+                      </div>
+                      <span className="font-black text-red-600 text-sm">
+                        Pend: ${(p.montoOriginal - p.montoPagado).toLocaleString('es-ES', { minimumFractionDigits: 2 })}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-2">
+                  <h4 className="text-[10px] font-black uppercase tracking-widest text-slate-400">
+                    Pagos programados sin préstamo ({pagosHuerfanos.length})
+                  </h4>
+                  {pagosHuerfanos.length === 0 ? (
+                    <p className="text-xs text-emerald-600 font-bold">✓ Todos los pagos programados tienen préstamo vigente.</p>
+                  ) : pagosHuerfanos.map(m => (
+                    <div key={m.id} className="flex justify-between items-center bg-red-50 border border-red-100 p-3.5 rounded-2xl">
+                      <div>
+                        <span className="font-bold text-slate-800 text-sm block">{m.nombre}</span>
+                        <span className="text-[10px] text-slate-400 font-bold">
+                          {m.fecha?.toDate().toLocaleDateString('es-ES', { day: '2-digit', month: 'short' })} · Préstamo pagado o eliminado
+                        </span>
+                      </div>
+                      <span className="font-black text-red-600 text-sm">
+                        -${m.monto.toLocaleString('es-ES', { minimumFractionDigits: 2 })}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Próximos pagos programados */}
+              <div className="bg-white border border-slate-100 p-6 rounded-[2.5rem] shadow-sm space-y-3">
+                <h3 className="text-xs font-black uppercase tracking-widest text-slate-400">
+                  Próximos pagos programados ({pagosProgramadosPendientes.length})
+                </h3>
+                {pagosProgramadosPendientes.length === 0 ? (
+                  <p className="text-xs text-slate-400 text-center py-4 font-medium">No hay pagos programados pendientes.</p>
+                ) : pagosProgramadosPendientes.map(m => (
+                  <div key={m.id} className="flex justify-between items-center bg-slate-50 border border-slate-100 p-3.5 rounded-2xl">
+                    <div>
+                      <span className="font-bold text-slate-800 text-sm block">{m.nombre}</span>
+                      <span className="text-[10px] text-slate-400 font-bold">
+                        {m.fecha?.toDate().toLocaleDateString('es-ES', { day: '2-digit', month: 'short' })} · {prestamos.find(pr => pr.id === m.prestamoId)?.deudor || "Préstamo"}
+                      </span>
+                    </div>
+                    <span className="font-black text-slate-900 text-sm">
+                      -${m.monto.toLocaleString('es-ES', { minimumFractionDigits: 2 })}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {/* Vincular movimientos pasados */}
+              <div className="bg-white border border-slate-100 p-6 rounded-[2.5rem] shadow-sm space-y-4">
+                <h3 className="text-xs font-black uppercase tracking-widest text-slate-400 flex items-center gap-2">
+                  <Link2 className="w-4 h-4 text-nu-purple" />
+                  Vincular movimientos pasados
+                </h3>
+                <p className="text-xs text-slate-500 font-medium">
+                  Egresos de la quincena sin vínculo al fondo. Vincúlalos como origen (crean el préstamo) o como pago programado de un préstamo existente.
+                </p>
+
+                <div className="flex items-center justify-between bg-slate-50 border border-slate-100 p-2 rounded-2xl">
+                  <button
+                    onClick={() => cargarCuadre(getPreviousQuincena(cuadreRango))}
+                    className="p-2.5 hover:bg-white rounded-xl transition-colors"
+                  >
+                    <ChevronLeft className="w-5 h-5 text-slate-400" />
+                  </button>
+                  <span className="text-sm font-bold text-slate-800 capitalize">{cuadreRango.label}</span>
+                  <button
+                    onClick={() => cargarCuadre(getNextQuincena(cuadreRango))}
+                    className="p-2.5 hover:bg-white rounded-xl transition-colors"
+                  >
+                    <ChevronRight className="w-5 h-5 text-slate-400" />
+                  </button>
+                </div>
+
+                {isLoadingRango ? (
+                  <div className="py-8 flex justify-center">
+                    <Loader2 className="w-6 h-6 animate-spin text-nu-purple" />
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {sinVinculoRango.map(m => (
+                      <div key={m.id} className="bg-slate-50 border border-slate-100 p-4 rounded-2xl space-y-3">
+                        <div className="flex justify-between items-center">
+                          <div>
+                            <p className="font-bold text-slate-800 text-sm">{m.nombre}</p>
+                            <span className="text-[10px] text-slate-400 font-bold uppercase">
+                              {m.fecha?.toDate().toLocaleDateString('es-ES', { day: '2-digit', month: 'short' })}
+                            </span>
+                          </div>
+                          <span className="font-black text-slate-900">
+                            -${m.monto.toLocaleString('es-ES', { minimumFractionDigits: 2 })}
+                          </span>
+                        </div>
+                        <select
+                          className="w-full bg-white border-2 border-slate-100 rounded-2xl px-4 py-3 focus:border-nu-purple outline-none font-bold text-slate-800 text-sm appearance-none"
+                          value=""
+                          onChange={(e) => handleVincularRetro(m, e.target.value)}
+                        >
+                          <option value="">Vincular…</option>
+                          <option value="__nuevo__">Crear préstamo desde este gasto</option>
+                          {prestamosActivos.map(p => (
+                            <option key={p.id} value={p.id}>
+                              Pagar a: {p.deudor} (Pend: ${(p.montoOriginal - p.montoPagado).toLocaleString()})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
+                    {sinVinculoRango.length === 0 && (
+                      <p className="text-xs text-slate-400 text-center py-4 font-medium">Nada por vincular en esta quincena.</p>
+                    )}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
           {/* DRAWERS Y MODALES */}
 
           {/* Drawer 1: Aportar / Retirar Ahorro Base */}
@@ -851,6 +1303,24 @@ export default function AhorrosPage() {
                   value={nuevoPrestamo.fechaEstimada}
                   onChange={(e) => setNuevoPrestamo({ ...nuevoPrestamo, fechaEstimada: e.target.value })}
                 />
+              </div>
+
+              <div className="space-y-2">
+                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 ml-4">
+                  Quincena de recuperación (Opcional)
+                </label>
+                <select
+                  className="w-full bg-slate-50 border-2 border-transparent rounded-[1.5rem] px-6 py-4 focus:border-nu-purple focus:bg-white outline-none transition-all font-bold text-slate-800 text-sm appearance-none"
+                  value={nuevoPrestamo.quincenaRecuperacion}
+                  onChange={(e) => setNuevoPrestamo({ ...nuevoPrestamo, quincenaRecuperacion: e.target.value as "" | "actual" | "siguiente" })}
+                >
+                  <option value="">Sin programar (lo haré después)</option>
+                  <option value="actual">Quincena actual ({quincenaActual.label})</option>
+                  <option value="siguiente">Siguiente quincena ({quincenaSiguiente.label})</option>
+                </select>
+                <p className="text-[11px] text-slate-500 font-medium ml-4">
+                  Crea el pago programado en esa quincena. No se crea abono hasta el cierre.
+                </p>
               </div>
 
               <div className="space-y-2">
@@ -985,6 +1455,11 @@ export default function AhorrosPage() {
                           <span className="text-[10px] text-slate-400 font-bold uppercase">
                             {pag.fecha?.toDate().toLocaleDateString('es-ES', { day: '2-digit', month: 'short' })}
                           </span>
+                          {pag.origen === "cierre_quincena" && (
+                            <span className="text-[9px] bg-emerald-50 text-emerald-600 px-1.5 py-0.5 rounded-md font-black uppercase ml-2">
+                              Cierre de quincena
+                            </span>
+                          )}
                         </div>
                         <span className="font-black text-emerald-600 text-base">
                           +${pag.monto.toLocaleString('es-ES', { minimumFractionDigits: 2 })}

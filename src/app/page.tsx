@@ -15,7 +15,9 @@ import {
   Timestamp,
   where,
   updateDoc,
-  writeBatch
+  writeBatch,
+  getDocs,
+  getDoc
 } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
@@ -40,7 +42,10 @@ import {
   CheckSquare,
   Check,
   CalendarDays,
-  MoveRight
+  MoveRight,
+  Lock,
+  LockOpen,
+  CheckCircle2
 } from "lucide-react";
 import Link from "next/link";
 import { 
@@ -50,6 +55,14 @@ import {
   getNextNQuincenas,
   QuincenaRange 
 } from "@/lib/dateUtils";
+import {
+  CorteQuincena,
+  PrestamoVinculo,
+  corteDeRango,
+  esQuincenaTerminada,
+  montoAAplicar,
+  nuevoEstadoPrestamo,
+} from "@/lib/cortesQuincena";
 import BottomDrawer from "@/components/BottomDrawer";
 import ParcialidadesDrawer from "@/components/ParcialidadesDrawer";
 import Navbar from "@/components/Navbar";
@@ -68,6 +81,15 @@ interface Movimiento {
   agrupadorId?: string;
   segmentoId?: string;
   prestamoId?: string;
+  /**
+   * Rol del vínculo con el préstamo (ver src/lib/cortesQuincena.ts).
+   * "origen": el egreso crea el préstamo. "pago_programado": el egreso es
+   * un pago planeado que se vuelve abono al cerrar la quincena.
+   * "abono": el ingreso se abona de inmediato al préstamo.
+   * El vínculo es el único acoplamiento fondo-quincena: nunca depende del
+   * nombre de un agrupador.
+   */
+  prestamoVinculo?: PrestamoVinculo;
   planId?: string;
 }
 
@@ -84,8 +106,9 @@ interface PrestamoSimple {
   montoPagado: number;
 }
 
-type NuevoMovimiento = Omit<Movimiento, "id" | "fecha" | "userId" | "monto"> & {
+type NuevoMovimiento = Omit<Movimiento, "id" | "fecha" | "userId" | "monto" | "prestamoVinculo"> & {
   monto: string;
+  prestamoVinculo: PrestamoVinculo | "";
 };
 
 export default function Home() {
@@ -93,7 +116,10 @@ export default function Home() {
   const [movimientos, setMovimientos] = useState<Movimiento[]>([]);
   const [agrupadores, setAgrupadores] = useState<Agrupador[]>([]);
   const [prestamosActivos, setPrestamosActivos] = useState<PrestamoSimple[]>([]);
-  const [nuevoMovimiento, setNuevoMovimiento] = useState<NuevoMovimiento>({ nombre: "", monto: "", tipo: "egreso" as const, agrupadorId: "", segmentoId: "", prestamoId: "" });
+  const [nuevoMovimiento, setNuevoMovimiento] = useState<NuevoMovimiento>({ nombre: "", monto: "", tipo: "egreso" as const, agrupadorId: "", segmentoId: "", prestamoId: "", prestamoVinculo: "" });
+  const [cortes, setCortes] = useState<CorteQuincena[]>([]);
+  const [isClosing, setIsClosing] = useState(false);
+  const [isReopening, setIsReopening] = useState(false);
   const [isAdding, setIsAdding] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [movimientoAEliminar, setMovimientoAEliminar] = useState<Movimiento | null>(null);
@@ -158,10 +184,19 @@ export default function Home() {
       setPrestamosActivos(data);
     });
 
+    // Suscripción a cortes de quincena (cierre con bloqueo suave)
+    const qCortes = query(collection(db, "cortes_quincena"), where("userId", "==", user.uid));
+    const unsubCortes = onSnapshot(qCortes, (snap) => {
+      const data = snap.docs.map(d => ({ id: d.id, ...d.data() })) as CorteQuincena[];
+      data.sort((a, b) => b.fechaCierre.toMillis() - a.fechaCierre.toMillis());
+      setCortes(data);
+    });
+
     return () => {
       unsubscribe();
       unsubAgr();
       unsubPrest();
+      unsubCortes();
     };
   }, [user, currentRange]);
 
@@ -193,41 +228,148 @@ export default function Home() {
     }
   };
 
+  /** Abono generado por un cierre para este movimiento (si existe). */
+  const buscarAbonoAplicado = async (movimientoId: string): Promise<{ id: string; prestamoId: string; monto: number } | null> => {
+    if (!user) return null;
+    const snap = await getDocs(query(
+      collection(db, "prestamo_pagos"),
+      where("userId", "==", user.uid),
+      where("movimientoId", "==", movimientoId),
+      where("origen", "==", "cierre_quincena")
+    ));
+    if (snap.empty) return null;
+    const d = snap.docs[0];
+    const data = d.data();
+    return { id: d.id, prestamoId: data.prestamoId as string, monto: data.monto as number };
+  };
+
+  /**
+   * Reversa un abono aplicado por cierre: borra el pago, resta lo pagado
+   * del préstamo y saca el movimiento de la lista de procesados del corte,
+   * para que un re-cierre pueda volver a aplicarlo si sigue vinculado.
+   */
+  const reversarAbono = async (pago: { id: string; prestamoId: string; monto: number; movimientoId: string }) => {
+    if (!user) return;
+    const batch = writeBatch(db);
+    batch.delete(doc(db, "prestamo_pagos", pago.id));
+    const prestamoSnap = await getDoc(doc(db, "prestamos", pago.prestamoId));
+    if (prestamoSnap.exists()) {
+      const data = prestamoSnap.data();
+      const nuevoPagado = Math.max(0, (data.montoPagado as number) - pago.monto);
+      batch.update(doc(db, "prestamos", pago.prestamoId), {
+        montoPagado: nuevoPagado,
+        estado: nuevoEstadoPrestamo(data.montoOriginal as number, nuevoPagado),
+      });
+    }
+    const corte = cortes.find(c => c.movimientosProcesados.includes(pago.movimientoId));
+    if (corte) {
+      batch.update(doc(db, "cortes_quincena", corte.id), {
+        movimientosProcesados: corte.movimientosProcesados.filter(id => id !== pago.movimientoId),
+        abonosAplicados: Math.max(0, corte.abonosAplicados - 1),
+        montoAplicado: Math.max(0, corte.montoAplicado - pago.monto),
+      });
+    }
+    await batch.commit();
+  };
+
   const handleSubmitMovimiento = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!nuevoMovimiento.nombre || !nuevoMovimiento.monto || !user) return;
     setIsAdding(true);
     try {
       const montoNum = parseFloat(nuevoMovimiento.monto);
-      const movementData = {
-        nombre: nuevoMovimiento.nombre,
-        monto: montoNum,
-        tipo: nuevoMovimiento.tipo,
-        userId: user.uid,
-        agrupadorId: nuevoMovimiento.agrupadorId || null,
-        segmentoId: config.segmentsEnabled && nuevoMovimiento.tipo === "egreso" ? (nuevoMovimiento.segmentoId || null) : null,
-        prestamoId: nuevoMovimiento.tipo === "ingreso" && nuevoMovimiento.prestamoId ? nuevoMovimiento.prestamoId : null
-      };
-
       const todayRange = getQuincenaRange(new Date());
       const isCurrentQuincena =
         currentRange.start.getTime() === todayRange.start.getTime() &&
         currentRange.end.getTime() === todayRange.end.getTime();
-      
-      const fechaMovimiento = isCurrentQuincena 
-        ? Timestamp.now() 
+
+      const fechaMovimiento = isCurrentQuincena
+        ? Timestamp.now()
         : Timestamp.fromDate(currentRange.start);
 
+      // Rol del vínculo según el tipo y la selección del formulario.
+      // "__nuevo__" = el egreso crea el préstamo (origen).
+      const esOrigen = nuevoMovimiento.tipo === "egreso" && nuevoMovimiento.prestamoId === "__nuevo__";
+      const esPagoProgramado = nuevoMovimiento.tipo === "egreso" && !!nuevoMovimiento.prestamoId && nuevoMovimiento.prestamoId !== "__nuevo__";
+      const esAbonoIngreso = nuevoMovimiento.tipo === "ingreso" && !!nuevoMovimiento.prestamoId;
+
       if (editingId) {
+        const original = movimientos.find(m => m.id === editingId);
+        // Si el movimiento ya generó un abono al cerrar la quincena y se
+        // cambia su monto, su préstamo o su vínculo, hay que decidir si el
+        // abono también se reversa.
+        if (original && original.prestamoVinculo === "pago_programado") {
+          const cambioRelevante =
+            original.monto !== montoNum ||
+            original.prestamoId !== (esPagoProgramado ? nuevoMovimiento.prestamoId : undefined) ||
+            (!esPagoProgramado && !!original.prestamoId);
+          if (cambioRelevante) {
+            const aplicado = await buscarAbonoAplicado(editingId);
+            if (aplicado) {
+              const prestamo = prestamosActivos.find(p => p.id === aplicado.prestamoId);
+              if (!confirm(`Este movimiento ya generó un abono de $${aplicado.monto.toLocaleString('es-ES', { minimumFractionDigits: 2 })}${prestamo ? ` a ${prestamo.deudor}` : ""} al cerrar la quincena. Si guardas este cambio sin reversarlo, el abono quedará desfasado.\n\n¿Reversar el abono también? (Aceptar = reversar y guardar, Cancelar = no guardar)`)) {
+                return;
+              }
+              await reversarAbono({ ...aplicado, movimientoId: editingId });
+            }
+          }
+        }
+        // Un movimiento "origen" mantiene su vínculo: el préstamo ya existe
+        // y no se puede convertir en pago programado desde aquí.
+        const esOrigenOriginal = original?.prestamoVinculo === "origen";
+        const movementData = {
+          nombre: nuevoMovimiento.nombre,
+          monto: montoNum,
+          tipo: nuevoMovimiento.tipo,
+          userId: user.uid,
+          agrupadorId: nuevoMovimiento.agrupadorId || null,
+          segmentoId: config.segmentsEnabled && nuevoMovimiento.tipo === "egreso" ? (nuevoMovimiento.segmentoId || null) : null,
+          prestamoId: esOrigenOriginal ? (original?.prestamoId || null) : (esPagoProgramado || esAbonoIngreso ? (nuevoMovimiento.prestamoId || null) : null),
+          prestamoVinculo: esOrigenOriginal ? "origen" as const : (esPagoProgramado ? "pago_programado" as const : esAbonoIngreso ? "abono" as const : null),
+        };
         await updateDoc(doc(db, "movimientos", editingId), movementData);
       } else {
+        let prestamoIdFinal: string | null = null;
+        let vinculoFinal: PrestamoVinculo | null = null;
+
+        // "origen": el gasto crea el préstamo en el fondo.
+        if (esOrigen) {
+          const prestamoRef = await addDoc(collection(db, "prestamos"), {
+            userId: user.uid,
+            deudor: nuevoMovimiento.nombre.trim(),
+            montoOriginal: montoNum,
+            montoPagado: 0,
+            estado: "pendiente",
+            fechaPrestamo: fechaMovimiento,
+            fechaEstimadaPago: null,
+            notas: `Creado desde gasto de quincena: ${nuevoMovimiento.nombre.trim()}`,
+          });
+          prestamoIdFinal = prestamoRef.id;
+          vinculoFinal = "origen";
+        } else if (esPagoProgramado) {
+          // "pago_programado": solo se guarda el vínculo, SIN crear abono.
+          // El abono se crea al cerrar la quincena.
+          prestamoIdFinal = nuevoMovimiento.prestamoId || null;
+          vinculoFinal = "pago_programado";
+        } else if (esAbonoIngreso) {
+          prestamoIdFinal = nuevoMovimiento.prestamoId || null;
+          vinculoFinal = "abono";
+        }
+
         const movRef = await addDoc(collection(db, "movimientos"), {
-          ...movementData,
+          nombre: nuevoMovimiento.nombre,
+          monto: montoNum,
+          tipo: nuevoMovimiento.tipo,
+          userId: user.uid,
+          agrupadorId: nuevoMovimiento.agrupadorId || null,
+          segmentoId: config.segmentsEnabled && nuevoMovimiento.tipo === "egreso" ? (nuevoMovimiento.segmentoId || null) : null,
+          prestamoId: prestamoIdFinal,
+          prestamoVinculo: vinculoFinal,
           fecha: fechaMovimiento,
         });
 
-        // Si se vinculó a un préstamo al crear un ingreso
-        if (nuevoMovimiento.tipo === "ingreso" && nuevoMovimiento.prestamoId) {
+        // Si se vinculó a un préstamo al crear un ingreso, el abono es inmediato.
+        if (esAbonoIngreso) {
           const targetPrestamo = prestamosActivos.find(p => p.id === nuevoMovimiento.prestamoId);
           if (targetPrestamo) {
             await addDoc(collection(db, "prestamo_pagos"), {
@@ -236,19 +378,19 @@ export default function Home() {
               monto: montoNum,
               fecha: fechaMovimiento,
               nota: `Abono desde ingreso quincenal: ${nuevoMovimiento.nombre}`,
-              movimientoId: movRef.id
+              movimientoId: movRef.id,
+              origen: "ingreso",
             });
 
             const nuevoMontoPagado = targetPrestamo.montoPagado + montoNum;
-            const nuevoEstado = nuevoMontoPagado >= targetPrestamo.montoOriginal ? "pagado" : "parcial";
             await updateDoc(doc(db, "prestamos", targetPrestamo.id), {
               montoPagado: nuevoMontoPagado,
-              estado: nuevoEstado
+              estado: nuevoEstadoPrestamo(targetPrestamo.montoOriginal, nuevoMontoPagado),
             });
           }
         }
       }
-      
+
       resetForm();
       setIsDrawerOpen(false);
     } catch (error) {
@@ -259,20 +401,25 @@ export default function Home() {
   };
 
   const resetForm = () => {
-    setNuevoMovimiento({ nombre: "", monto: "", tipo: "egreso", agrupadorId: "", segmentoId: "", prestamoId: "" });
+    setNuevoMovimiento({ nombre: "", monto: "", tipo: "egreso", agrupadorId: "", segmentoId: "", prestamoId: "", prestamoVinculo: "" });
     setEditingId(null);
     setShowAiBadge(false);
     setLastClassifiedName("");
   };
 
   const handleEditClick = (mov: Movimiento) => {
+    if (quincenaCerrada) {
+      alert("Esta quincena está cerrada. Reábrela para editar movimientos.");
+      return;
+    }
     setNuevoMovimiento({
       nombre: mov.nombre,
       monto: mov.monto.toString(),
       tipo: mov.tipo,
       agrupadorId: mov.agrupadorId || "",
       segmentoId: mov.segmentoId || "",
-      prestamoId: mov.prestamoId || ""
+      prestamoId: mov.prestamoVinculo === "origen" ? mov.prestamoId || "" : (mov.prestamoId || ""),
+      prestamoVinculo: mov.prestamoVinculo || ""
     });
     setEditingId(mov.id);
     setIsDrawerOpen(true);
@@ -283,6 +430,18 @@ export default function Home() {
   const handleDeleteMovimiento = async (mov: Movimiento, deleteEntirePlan = false) => {
     setIsDeletingMovimiento(true);
     try {
+      // Si el movimiento ya generó un abono al cerrar la quincena, eliminar
+      // sin reversarlo dejaría el abono desfasado: se pregunta primero.
+      if (mov.prestamoVinculo === "pago_programado") {
+        const aplicado = await buscarAbonoAplicado(mov.id);
+        if (aplicado) {
+          const prestamo = prestamosActivos.find(p => p.id === aplicado.prestamoId);
+          if (!confirm(`Este movimiento ya generó un abono de $${aplicado.monto.toLocaleString('es-ES', { minimumFractionDigits: 2 })}${prestamo ? ` a ${prestamo.deudor}` : ""} al cerrar la quincena.\n\n¿Reversar el abono y eliminar el movimiento? (Cancelar = no eliminar)`)) {
+            return;
+          }
+          await reversarAbono({ ...aplicado, movimientoId: mov.id });
+        }
+      }
       if (deleteEntirePlan && mov.planId) {
         const { getDocs, query: fsQuery, collection: fsColl, where: fsWhere, writeBatch: fsBatch, doc: fsDoc } = await import("firebase/firestore");
         const snap = await getDocs(fsQuery(fsColl(db, "movimientos"), fsWhere("planId", "==", mov.planId)));
@@ -301,6 +460,136 @@ export default function Home() {
     }
   };
 
+  /**
+   * Cierre de quincena (bloqueo suave):
+   * - Convierte los egresos con prestamoVinculo "pago_programado" de este
+   *   rango en abonos del fondo (prestamo_pagos con origen "cierre_quincena").
+   * - NO crea ningún movimiento nuevo en la quincena: el egreso ya está ahí.
+   * - Aplica como máximo lo pendiente de cada préstamo (tope).
+   * - Idempotente: los movimientos ya procesados (corte.movimientosProcesados)
+   *   se saltan, así que un re-cierre tras reabrir no duplica abonos.
+   */
+  const handleCerrarQuincena = async () => {
+    if (!user) return;
+    const ahora = new Date();
+    if (!esQuincenaTerminada(currentRange, ahora)) {
+      const diasRestantes = Math.ceil((currentRange.end.getTime() - ahora.getTime()) / 86400000);
+      if (!confirm(`Esta quincena aún no termina (termina el ${currentRange.end.toLocaleDateString('es-ES', { day: '2-digit', month: 'short' })}, faltan ${diasRestantes} ${diasRestantes === 1 ? "día" : "días"}).\n\n¿Seguro que quieres cerrarla ahora?`)) return;
+    }
+
+    setIsClosing(true);
+    try {
+      const yaProcesados = new Set(corteActual?.movimientosProcesados ?? []);
+      const candidatos = movimientos.filter(m =>
+        m.tipo === "egreso" &&
+        m.prestamoVinculo === "pago_programado" &&
+        m.prestamoId &&
+        !yaProcesados.has(m.id)
+      );
+
+      // Todos los préstamos (no solo los activos): un pago programado puede
+      // apuntar a un préstamo ya pagado o eliminado.
+      const snapPrest = await getDocs(query(collection(db, "prestamos"), where("userId", "==", user.uid)));
+      const prestamosMap = new Map<string, { id: string; deudor: string; montoOriginal: number; montoPagado: number; estado: string }>(
+        snapPrest.docs.map(d => {
+          const data = d.data();
+          return [d.id, { id: d.id, deudor: data.deudor as string, montoOriginal: data.montoOriginal as number, montoPagado: data.montoPagado as number, estado: data.estado as string }];
+        })
+      );
+
+      const aplicar: { mov: Movimiento; prestamo: { id: string; deudor: string; montoOriginal: number; montoPagado: number; estado: string }; montoAplicar: number; parcial: boolean }[] = [];
+      const omitidos: { mov: Movimiento; motivo: string }[] = [];
+      for (const m of candidatos) {
+        const p = prestamosMap.get(m.prestamoId!);
+        if (!p) { omitidos.push({ mov: m, motivo: "el préstamo fue eliminado" }); continue; }
+        if (p.estado === "pagado") { omitidos.push({ mov: m, motivo: "el préstamo ya está pagado" }); continue; }
+        const pendiente = p.montoOriginal - p.montoPagado;
+        const montoAplicar = montoAAplicar(m.monto, pendiente);
+        if (montoAplicar <= 0) { omitidos.push({ mov: m, motivo: "sin saldo pendiente" }); continue; }
+        aplicar.push({ mov: m, prestamo: p, montoAplicar, parcial: montoAplicar < m.monto });
+      }
+
+      const total = aplicar.reduce((a, x) => a + x.montoAplicar, 0);
+      const lineas = aplicar.map(x =>
+        `• ${x.mov.nombre} → ${x.prestamo.deudor}: $${x.montoAplicar.toLocaleString('es-ES', { minimumFractionDigits: 2 })}${x.parcial ? ` (de $${x.mov.monto.toLocaleString('es-ES', { minimumFractionDigits: 2 })} planeados; solo quedaban $${(x.prestamo.montoOriginal - x.prestamo.montoPagado).toLocaleString('es-ES', { minimumFractionDigits: 2 })} pendientes)` : ""}`
+      ).join("\n");
+      const omit = omitidos.map(o =>
+        `• ${o.mov.nombre}: ${o.motivo}`
+      ).join("\n");
+
+      if (!confirm(`Vas a cerrar ${currentRange.label}.\n\n${aplicar.length > 0 ? `Se aplicarán ${aplicar.length} ${aplicar.length === 1 ? "abono" : "abonos"} por $${total.toLocaleString('es-ES', { minimumFractionDigits: 2 })}:\n${lineas}` : "No hay pagos programados pendientes en esta quincena."}${omitidos.length > 0 ? `\n\nNo se aplicarán:\n${omit}` : ""}\n\n¿Confirmar cierre?`)) return;
+
+      const fechaCierre = Timestamp.now();
+      const batch = writeBatch(db);
+      const nuevosProcesados = [...yaProcesados];
+      // Acumular por préstamo: dos pagos al mismo préstamo en un cierre
+      // deben sumar, no pisarse.
+      const porPrestamo = new Map<string, { prestamo: { id: string; deudor: string; montoOriginal: number; montoPagado: number; estado: string }; totalAplicar: number }>();
+      for (const x of aplicar) {
+        const pagoRef = doc(collection(db, "prestamo_pagos"));
+        batch.set(pagoRef, {
+          userId: user.uid,
+          prestamoId: x.prestamo.id,
+          monto: x.montoAplicar,
+          fecha: fechaCierre,
+          nota: `Abono por cierre de quincena: ${x.mov.nombre}`,
+          movimientoId: x.mov.id,
+          origen: "cierre_quincena",
+        });
+        nuevosProcesados.push(x.mov.id);
+        const acc = porPrestamo.get(x.prestamo.id) ?? { prestamo: x.prestamo, totalAplicar: 0 };
+        acc.totalAplicar += x.montoAplicar;
+        porPrestamo.set(x.prestamo.id, acc);
+      }
+      for (const { prestamo, totalAplicar } of porPrestamo.values()) {
+        const nuevoPagado = prestamo.montoPagado + totalAplicar;
+        batch.update(doc(db, "prestamos", prestamo.id), {
+          montoPagado: nuevoPagado,
+          estado: nuevoEstadoPrestamo(prestamo.montoOriginal, nuevoPagado),
+        });
+      }
+      const corteRef = corteActual
+        ? doc(db, "cortes_quincena", corteActual.id)
+        : doc(collection(db, "cortes_quincena"));
+      batch.set(corteRef, {
+        userId: user.uid,
+        inicio: Timestamp.fromDate(currentRange.start),
+        fin: Timestamp.fromDate(currentRange.end),
+        fechaCierre,
+        estado: "cerrada",
+        abonosAplicados: (corteActual?.abonosAplicados ?? 0) + aplicar.length,
+        montoAplicado: (corteActual?.montoAplicado ?? 0) + total,
+        movimientosProcesados: nuevosProcesados,
+      }, { merge: true });
+      await batch.commit();
+      alert(`✓ Quincena cerrada. ${aplicar.length} ${aplicar.length === 1 ? "abono aplicado" : "abonos aplicados"} por $${total.toLocaleString('es-ES', { minimumFractionDigits: 2 })}.`);
+    } catch (err) {
+      console.error("Error al cerrar la quincena", err);
+      alert("Hubo un error al cerrar la quincena.");
+    } finally {
+      setIsClosing(false);
+    }
+  };
+
+  /**
+   * Reapertura (bloqueo suave): la quincena vuelve a ser editable.
+   * Los abonos ya aplicados NO se deshacen; un re-cierre solo aplica los
+   * pagos que aún no están procesados.
+   */
+  const handleReabrirQuincena = async () => {
+    if (!user || !corteActual) return;
+    if (!confirm(`Vas a reabrir ${currentRange.label} (cerrada el ${corteActual.fechaCierre.toDate().toLocaleDateString('es-ES', { day: '2-digit', month: 'short', year: 'numeric' })}).\n\nLos abonos ya aplicados NO se deshacen; solo podrás volver a editar movimientos. ¿Reabrir?`)) return;
+    setIsReopening(true);
+    try {
+      await updateDoc(doc(db, "cortes_quincena", corteActual.id), { estado: "reabierta" });
+    } catch (err) {
+      console.error("Error al reabrir la quincena", err);
+      alert("Hubo un error al reabrir la quincena.");
+    } finally {
+      setIsReopening(false);
+    }
+  };
+
   const navNext = () => {
     setSelectedIds(new Set());
     setCurrentRange(getNextQuincena(currentRange));
@@ -315,6 +604,10 @@ export default function Home() {
   };
 
   const toggleSelectMode = () => {
+    if (!isSelectingMode && quincenaCerrada) {
+      alert("Esta quincena está cerrada. Reábrela para editar movimientos.");
+      return;
+    }
     if (isSelectingMode) {
       setSelectedIds(new Set());
     }
@@ -345,6 +638,29 @@ export default function Home() {
     if (selectedIds.size === 0 || !user) return;
     if (!confirm(`¿Estás seguro de eliminar los ${selectedIds.size} movimientos seleccionados?`)) return;
 
+    // Si alguno ya generó un abono al cerrar la quincena, el borrado en lote
+    // no puede decidir la reversión: se hace uno por uno.
+    const seleccionados = movimientos.filter(m => selectedIds.has(m.id));
+    const conPagoProgramado = seleccionados.filter(m => m.prestamoVinculo === "pago_programado");
+    if (conPagoProgramado.length > 0) {
+      const ids = conPagoProgramado.map(m => m.id);
+      let tieneAplicados = false;
+      for (let i = 0; i < ids.length; i += 30) {
+        const chunk = ids.slice(i, i + 30);
+        const snap = await getDocs(query(
+          collection(db, "prestamo_pagos"),
+          where("userId", "==", user.uid),
+          where("movimientoId", "in", chunk),
+          where("origen", "==", "cierre_quincena")
+        ));
+        if (!snap.empty) { tieneAplicados = true; break; }
+      }
+      if (tieneAplicados) {
+        alert("Algunos movimientos seleccionados ya generaron abonos al cerrar la quincena. Elimínalos uno por uno para decidir si reversas el abono.");
+        return;
+      }
+    }
+
     setIsProcessingBulk(true);
     try {
       const batch = writeBatch(db);
@@ -364,6 +680,10 @@ export default function Home() {
 
   const handleBulkMoveQuincena = async (targetRange: QuincenaRange) => {
     if (selectedIds.size === 0 || !user) return;
+    if (quincenaCerrada) {
+      alert("Esta quincena está cerrada. Reábrela para mover movimientos.");
+      return;
+    }
     setIsProcessingBulk(true);
     try {
       const batch = writeBatch(db);
@@ -389,6 +709,10 @@ export default function Home() {
 
   const handleCargarRecurrentes = async () => {
     if (!user) return;
+    if (quincenaCerrada) {
+      alert("Esta quincena está cerrada. Reábrela para cargar movimientos.");
+      return;
+    }
     setIsLoadingRecurrentes(true);
     try {
       const { getDocs, query: fsQuery, collection: fsCollection, where: fsWhere } = await import("firebase/firestore");
@@ -437,6 +761,18 @@ export default function Home() {
   const totalIngresos = movimientos.filter(m => m.tipo === "ingreso").reduce((acc, m) => acc + m.monto, 0);
   const totalEgresos = movimientos.filter(m => m.tipo === "egreso").reduce((acc, m) => acc + m.monto, 0);
   const balance = totalIngresos - totalEgresos;
+
+  // Corte de la quincena que se está viendo (bloqueo suave: cerrada o reabierta).
+  // Cálculo directo (la lista de cortes es pequeña) en lugar de useMemo:
+  // el compilador no puede preservar esa memoización.
+  const corteActual = corteDeRango(cortes, currentRange);
+  const quincenaCerrada = corteActual?.estado === "cerrada";
+  // Movimiento en edición que creó su préstamo (vínculo "origen" bloqueado)
+  const movimientoEnEdicion = editingId ? movimientos.find(m => m.id === editingId) : null;
+  const editandoOrigen = movimientoEnEdicion?.prestamoVinculo === "origen";
+  const deudorOrigen = editandoOrigen
+    ? prestamosActivos.find(p => p.id === movimientoEnEdicion?.prestamoId)?.deudor
+    : undefined;
 
   // Cálculos para la selección múltiple
   const selectedMovimientos = useMemo(() => {
@@ -583,6 +919,45 @@ export default function Home() {
                   <ChevronRight className="w-5 h-5 text-slate-400" />
                 </button>
               </div>
+
+              {/* Estado del cierre de quincena (bloqueo suave) */}
+              <div className="flex items-center justify-between bg-white border border-slate-100 px-4 py-3 rounded-2xl shadow-sm">
+                {quincenaCerrada ? (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <Lock className="w-4 h-4 text-emerald-600" />
+                      <span className="text-xs font-bold text-slate-700">
+                        Cerrada el {corteActual?.fechaCierre.toDate().toLocaleDateString('es-ES', { day: '2-digit', month: 'short', year: 'numeric' })}
+                      </span>
+                    </div>
+                    <button
+                      onClick={handleReabrirQuincena}
+                      disabled={isReopening}
+                      className="flex items-center gap-1.5 px-3 py-2 bg-amber-50 text-amber-700 rounded-xl text-xs font-black hover:bg-amber-100 transition-colors disabled:opacity-50"
+                    >
+                      {isReopening ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <LockOpen className="w-3.5 h-3.5" />}
+                      Reabrir
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                      <span className="text-xs font-bold text-slate-500">
+                        {corteActual ? "Quincena reabierta" : "Quincena abierta"}
+                      </span>
+                    </div>
+                    <button
+                      onClick={handleCerrarQuincena}
+                      disabled={isClosing}
+                      className="flex items-center gap-1.5 px-3 py-2 bg-nu-purple-light text-nu-purple rounded-xl text-xs font-black hover:bg-nu-purple hover:text-white transition-colors disabled:opacity-50"
+                    >
+                      {isClosing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                      Cerrar quincena
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
 
             {/* Balance Card Mejorada */}
@@ -602,6 +977,10 @@ export default function Home() {
               <div className="flex gap-8 pb-2">
                 <button 
                   onClick={() => {
+                    if (quincenaCerrada) {
+                      alert("Esta quincena está cerrada. Reábrela para agregar movimientos.");
+                      return;
+                    }
                     resetForm();
                     setIsDrawerOpen(true);
                   }}
@@ -661,14 +1040,15 @@ export default function Home() {
               <div className="space-y-8">
                 <div className="flex bg-slate-100 p-1.5 rounded-2xl">
                   <button 
-                    onClick={() => setNuevoMovimiento({...nuevoMovimiento, tipo: "egreso"})}
+                    onClick={() => setNuevoMovimiento({...nuevoMovimiento, tipo: "egreso", prestamoId: "", prestamoVinculo: ""})}
                     className={`flex-1 py-3.5 rounded-xl font-black text-sm transition-all ${nuevoMovimiento.tipo === "egreso" ? "bg-white text-nu-purple shadow-md" : "text-slate-500"}`}
                   >
                     Egreso
                   </button>
                   <button 
-                    onClick={() => setNuevoMovimiento({...nuevoMovimiento, tipo: "ingreso"})}
-                    className={`flex-1 py-3.5 rounded-xl font-black text-sm transition-all ${nuevoMovimiento.tipo === "ingreso" ? "bg-white text-emerald-600 shadow-md" : "text-slate-500"}`}
+                    disabled={editandoOrigen}
+                    onClick={() => setNuevoMovimiento({...nuevoMovimiento, tipo: "ingreso", prestamoId: "", prestamoVinculo: ""})}
+                    className={`flex-1 py-3.5 rounded-xl font-black text-sm transition-all ${nuevoMovimiento.tipo === "ingreso" ? "bg-white text-emerald-600 shadow-md" : "text-slate-500"} ${editandoOrigen ? "opacity-40" : ""}`}
                   >
                     Ingreso
                   </button>
@@ -720,7 +1100,16 @@ export default function Home() {
                     </div>
                   )}
 
-                  {nuevoMovimiento.tipo === "ingreso" && prestamosActivos.length > 0 && (
+                  {editandoOrigen ? (
+                    <div className="bg-amber-50 border border-amber-100 p-4 rounded-2xl space-y-1">
+                      <p className="text-xs font-black text-amber-800">
+                        Este gasto creó el préstamo{deudorOrigen ? `: ${deudorOrigen}` : ""}.
+                      </p>
+                      <p className="text-[11px] text-amber-700 font-medium">
+                        El vínculo no se puede cambiar desde aquí. El préstamo se mantiene aunque elimines este movimiento.
+                      </p>
+                    </div>
+                  ) : (nuevoMovimiento.tipo === "egreso" || prestamosActivos.length > 0) && (
                     <div className="space-y-2">
                       <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 ml-4">Vincular a Préstamo (Opcional)</label>
                       <select 
@@ -729,10 +1118,27 @@ export default function Home() {
                         onChange={(e) => setNuevoMovimiento({...nuevoMovimiento, prestamoId: e.target.value})}
                       >
                         <option value="">Sin Vincular a Préstamo</option>
+                        {nuevoMovimiento.tipo === "egreso" && (
+                          <option value="__nuevo__">Crear préstamo desde este gasto</option>
+                        )}
                         {prestamosActivos.map(p => (
-                          <option key={p.id} value={p.id}>Abonar a: {p.deudor} (Pend: ${(p.montoOriginal - p.montoPagado).toLocaleString()})</option>
+                          <option key={p.id} value={p.id}>
+                            {nuevoMovimiento.tipo === "ingreso"
+                              ? `Abonar a: ${p.deudor} (Pend: $${(p.montoOriginal - p.montoPagado).toLocaleString()})`
+                              : `Pagar a: ${p.deudor} (Pend: $${(p.montoOriginal - p.montoPagado).toLocaleString()})`}
+                          </option>
                         ))}
                       </select>
+                      {nuevoMovimiento.tipo === "egreso" && nuevoMovimiento.prestamoId && nuevoMovimiento.prestamoId !== "__nuevo__" && (
+                        <p className="text-[11px] text-slate-500 font-medium ml-4">
+                          Se programa el pago para el cierre de la quincena. No se crea abono todavía.
+                        </p>
+                      )}
+                      {nuevoMovimiento.tipo === "egreso" && nuevoMovimiento.prestamoId === "__nuevo__" && (
+                        <p className="text-[11px] text-slate-500 font-medium ml-4">
+                          Al guardar se creará el préstamo con este monto y quedará vinculado como origen.
+                        </p>
+                      )}
                     </div>
                   )}
 
@@ -1075,6 +1481,21 @@ export default function Home() {
                               {agrupadores.find(a => a.id === m.agrupadorId)?.nombre || "Agrupado"}
                             </span>
                           )}
+                          {m.prestamoVinculo === "pago_programado" && (
+                            <span className="text-[9px] bg-emerald-50 text-emerald-600 px-1.5 py-0.5 rounded-md font-black uppercase">
+                              Pago prog.
+                            </span>
+                          )}
+                          {m.prestamoVinculo === "origen" && (
+                            <span className="text-[9px] bg-amber-50 text-amber-600 px-1.5 py-0.5 rounded-md font-black uppercase">
+                              Origen préstamo
+                            </span>
+                          )}
+                          {m.prestamoVinculo === "abono" && (
+                            <span className="text-[9px] bg-emerald-50 text-emerald-600 px-1.5 py-0.5 rounded-md font-black uppercase">
+                              Abono
+                            </span>
+                          )}
                           {config && config.segmentsEnabled && m.segmentoId && (
                             <span 
                               className="text-[9px] px-1.5 py-0.5 rounded-md font-black uppercase text-white"
@@ -1093,6 +1514,10 @@ export default function Home() {
                       <button 
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (quincenaCerrada) {
+                            alert("Esta quincena está cerrada. Reábrela para eliminar movimientos.");
+                            return;
+                          }
                           setMovimientoAEliminar(m);
                         }}
                         className="p-2 text-slate-200 hover:text-red-500 transition-all"
