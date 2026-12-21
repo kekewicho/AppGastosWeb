@@ -24,7 +24,8 @@ import {
   AlertCircle,
   KeyRound,
   Copy,
-  RefreshCw
+  RefreshCw,
+  CalendarClock
 } from "lucide-react";
 import Link from "next/link";
 import { 
@@ -82,6 +83,8 @@ export default function DashboardPage() {
   const [isGeneratingApiKey, setIsGeneratingApiKey] = useState(false);
   const [generatedApiKey, setGeneratedApiKey] = useState<string | null>(null);
   const [apiKeyCopied, setApiKeyCopied] = useState(false);
+  const [isSavingWebhookConfig, setIsSavingWebhookConfig] = useState(false);
+  const [webhookConfigSaved, setWebhookConfigSaved] = useState(false);
 
   useEffect(() => {
     if (config) {
@@ -188,6 +191,32 @@ export default function DashboardPage() {
     } catch (err) {
       console.error(err);
       alert("No se pudo copiar la API Key automáticamente. Selecciónala y cópiala manualmente.");
+    }
+  };
+
+  const webhookAutoAdvanceDate = config.webhookAutoAdvanceDate ?? false;
+
+  const handleToggleWebhookAutoAdvance = async () => {
+    if (!user || isSavingWebhookConfig) return;
+    const nextValue = !webhookAutoAdvanceDate;
+    const detectedTimeZone =
+      Intl.DateTimeFormat().resolvedOptions().timeZone ||
+      config.webhookTimeZone ||
+      "America/Mexico_City";
+    setIsSavingWebhookConfig(true);
+    setWebhookConfigSaved(false);
+    try {
+      await updateConfig({
+        webhookAutoAdvanceDate: nextValue,
+        webhookTimeZone: detectedTimeZone,
+      });
+      setWebhookConfigSaved(true);
+      setTimeout(() => setWebhookConfigSaved(false), 2500);
+    } catch (err) {
+      console.error(err);
+      alert("Hubo un error al guardar la preferencia de automatizaciones.");
+    } finally {
+      setIsSavingWebhookConfig(false);
     }
   };
 
@@ -627,6 +656,50 @@ export default function DashboardPage() {
                 </div>
               )}
 
+              <div className="bg-slate-50 border border-slate-100 rounded-2xl p-4 space-y-3">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="space-y-1">
+                    <p className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                      <CalendarClock className="w-4 h-4 text-nu-purple shrink-0" />
+                      Ajustar fecha automáticamente
+                    </p>
+                    <p className="text-[11px] text-slate-500 font-medium leading-relaxed">
+                      Si la quincena actual está cerrada o su balance (ingresos − egresos) no alcanza para cubrir un egreso del webhook, se registra en la siguiente quincena disponible.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={webhookAutoAdvanceDate}
+                    aria-label="Ajustar fecha automáticamente en el webhook"
+                    onClick={handleToggleWebhookAutoAdvance}
+                    disabled={loadingConfig || isSavingWebhookConfig}
+                    className={`w-14 h-8 rounded-full transition-all relative flex items-center shrink-0 disabled:opacity-50 ${webhookAutoAdvanceDate ? "bg-nu-purple" : "bg-slate-200"}`}
+                  >
+                    <div className={`w-6 h-6 rounded-full bg-white shadow-md absolute transition-all ${webhookAutoAdvanceDate ? "left-7" : "left-1"}`} />
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[10px] font-medium text-slate-400">
+                  <span>
+                    {webhookAutoAdvanceDate
+                      ? `Quincenas sin ingresos se estiman con tus recurrentes${config.webhookTimeZone ? ` (${config.webhookTimeZone})` : ""}.`
+                      : "Desactivado: los movimientos se registran siempre en la fecha actual."}
+                  </span>
+                  {isSavingWebhookConfig && (
+                    <span className="shrink-0 flex items-center gap-1 text-nu-purple font-bold">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      Guardando
+                    </span>
+                  )}
+                  {!isSavingWebhookConfig && webhookConfigSaved && (
+                    <span className="shrink-0 flex items-center gap-1 text-emerald-600 font-bold">
+                      <Check className="w-3 h-3" />
+                      Guardado
+                    </span>
+                  )}
+                </div>
+              </div>
+
               <div className="bg-slate-50 border border-slate-100 rounded-2xl p-4 space-y-2 text-xs">
                 <p className="font-bold text-slate-700">Ejemplo de Payload JSON (POST):</p>
                 <pre className="bg-slate-900 text-slate-100 p-3 rounded-xl text-[11px] font-mono overflow-x-auto leading-relaxed">
@@ -639,7 +712,7 @@ export default function DashboardPage() {
                 </pre>
                 <p className="text-[10px] text-slate-500 font-medium">
                   Header: <code className="font-bold">x-api-key: TU_API_KEY</code> | Endpoint: <code className="font-bold">POST /api/webhook</code><br />
-                  <span className="text-slate-400 font-normal">* El campo <code className="font-bold">agrupador</code> es opcional. Puedes enviar el nombre o el ID del agrupador. Se creará automáticamente si no existe.</span>
+                  <span className="text-slate-400 font-normal">* El campo <code className="font-bold">agrupador</code> es opcional. Puedes enviar el nombre o el ID del agrupador. Se creará automáticamente si no existe. La respuesta incluye <code className="font-bold">fechaAjustada</code> y <code className="font-bold">quincena</code>.</span>
                 </p>
               </div>
 

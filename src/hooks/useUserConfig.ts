@@ -18,6 +18,10 @@ export interface UserConfig {
   saldoRealNu?: number;
   /** Momento de la última captura del saldo real. */
   fechaSaldoRealNu?: Timestamp | null;
+  /** Si está activo, el webhook mueve movimientos a la siguiente quincena abierta con capacidad. */
+  webhookAutoAdvanceDate?: boolean;
+  /** Zona horaria IANA del usuario para evaluar quincenas en el servidor. */
+  webhookTimeZone?: string;
 }
 
 export const DEFAULT_SEGMENTS: Segment[] = [
@@ -71,6 +75,8 @@ export function useUserConfig() {
             segments: data.segments ?? DEFAULT_SEGMENTS,
             saldoRealNu: data.saldoRealNu,
             fechaSaldoRealNu: data.fechaSaldoRealNu ?? null,
+            webhookAutoAdvanceDate: data.webhookAutoAdvanceDate ?? false,
+            webhookTimeZone: data.webhookTimeZone,
           });
         } else {
           // Si no existe, dejamos los valores por defecto
@@ -79,6 +85,8 @@ export function useUserConfig() {
             segments: DEFAULT_SEGMENTS,
             saldoRealNu: undefined,
             fechaSaldoRealNu: null,
+            webhookAutoAdvanceDate: false,
+            webhookTimeZone: undefined,
           });
         }
         setLoading(false);

@@ -2,6 +2,17 @@ import { NextResponse } from "next/server";
 import { getAdminDb } from "@/lib/firebaseAdmin";
 import { Timestamp, FieldValue } from "firebase-admin/firestore";
 import { hashApiKey } from "@/lib/apiKeys";
+import {
+  MAX_QUINCENAS_LOOKAHEAD,
+  getQuincenaRangeInTimeZone,
+  getZonedQuincenaRanges,
+  normalizeTimeZone,
+  resolveWebhookDate,
+  type CorteResumen,
+  type MovimientoResumen,
+  type QuincenaMotivo,
+  type RecurrenteResumen,
+} from "@/lib/webhookCapacity";
 
 /**
  * Webhook API para MyPocket
@@ -10,6 +21,11 @@ import { hashApiKey } from "@/lib/apiKeys";
  * scripts propios, etc.) insertar movimientos de forma remota, autenticándose
  * con la API Key personal generada por el usuario en su pantalla de
  * Configuración (sección "Automatizaciones").
+ *
+ * Si el usuario activa `webhookAutoAdvanceDate` en Ajustes, los movimientos
+ * se registran en la siguiente quincena abierta con capacidad suficiente
+ * (usando sus movimientos recurrentes como estimación cuando una quincena aún
+ * no tiene ingresos registrados).
  *
  * Headers requeridos:
  * - x-api-key: La API Key personal del usuario.
@@ -105,18 +121,105 @@ export async function POST(request: Request) {
       }
     }
 
-    // 4. Insertar en Firestore.
+    // 4. Determinar la fecha de registro (ajuste opcional por capacidad y cierres).
+    const now = new Date();
+    const userConfigSnap = await db.collection("user_configs").doc(userId).get();
+    const userConfigData = userConfigSnap.exists ? userConfigSnap.data() : undefined;
+    const autoAdvanceEnabled = userConfigData?.webhookAutoAdvanceDate === true;
+    const timeZone = normalizeTimeZone(userConfigData?.webhookTimeZone);
+
+    let fechaRegistro = now;
+    let fechaAjustada = false;
+    let quincenaLabel = getQuincenaRangeInTimeZone(now, timeZone).label;
+    let quincenaMotivo: QuincenaMotivo = "desactivado";
+
+    if (autoAdvanceEnabled) {
+      const ranges = getZonedQuincenaRanges(now, MAX_QUINCENAS_LOOKAHEAD, timeZone);
+      const horizonStart = Timestamp.fromDate(ranges[0].start);
+      const horizonEnd = Timestamp.fromDate(ranges[ranges.length - 1].end);
+
+      const [movimientosSnap, cortesSnap, recurrentesSnap] = await Promise.all([
+        db.collection("movimientos")
+          .where("userId", "==", userId)
+          .where("fecha", ">=", horizonStart)
+          .where("fecha", "<=", horizonEnd)
+          .get(),
+        db.collection("cortes_quincena")
+          .where("userId", "==", userId)
+          .get(),
+        db.collection("movimientos_recurrentes")
+          .where("userId", "==", userId)
+          .get(),
+      ]);
+
+      const movimientos: MovimientoResumen[] = [];
+      for (const docSnap of movimientosSnap.docs) {
+        const data = docSnap.data();
+        const itemTipo = data.tipo;
+        const itemMonto = Number(data.monto);
+        const fechaMs = data.fecha?.toMillis?.();
+        if ((itemTipo !== "ingreso" && itemTipo !== "egreso") || !Number.isFinite(itemMonto) || typeof fechaMs !== "number") {
+          continue;
+        }
+        movimientos.push({
+          monto: itemMonto,
+          tipo: itemTipo,
+          fechaMs,
+          recurrente: data.recurrente === true,
+        });
+      }
+
+      const cortes: CorteResumen[] = [];
+      for (const docSnap of cortesSnap.docs) {
+        const data = docSnap.data();
+        const inicioMs = data.inicio?.toMillis?.();
+        const finMs = data.fin?.toMillis?.();
+        const estado = data.estado;
+        if ((estado !== "cerrada" && estado !== "reabierta") || typeof inicioMs !== "number" || typeof finMs !== "number") {
+          continue;
+        }
+        cortes.push({ inicioMs, finMs, estado });
+      }
+
+      const recurrentes: RecurrenteResumen[] = [];
+      for (const docSnap of recurrentesSnap.docs) {
+        const data = docSnap.data();
+        const itemTipo = data.tipo;
+        const itemMonto = Number(data.monto);
+        if ((itemTipo !== "ingreso" && itemTipo !== "egreso") || !Number.isFinite(itemMonto)) {
+          continue;
+        }
+        recurrentes.push({ monto: itemMonto, tipo: itemTipo });
+      }
+
+      const resolved = resolveWebhookDate({
+        now,
+        timeZone,
+        tipo,
+        monto: montoNum,
+        movimientos,
+        cortes,
+        recurrentes,
+      });
+
+      fechaRegistro = resolved.fecha;
+      fechaAjustada = resolved.adjusted;
+      quincenaLabel = resolved.range.label;
+      quincenaMotivo = resolved.motivo;
+    }
+
+    // 5. Insertar en Firestore.
     const docRef = await db.collection("movimientos").add({
       userId,
       nombre,
       monto: montoNum,
       tipo,
-      fecha: Timestamp.now(),
+      fecha: Timestamp.fromDate(fechaRegistro),
       agrupadorId: agrupadorId ?? null,
       source: "webhook"
     });
 
-    // 5. Registrar el último uso de la API Key (sin bloquear la respuesta si falla).
+    // 6. Registrar el último uso de la API Key (sin bloquear la respuesta si falla).
     lookupRef.update({ lastUsedAt: FieldValue.serverTimestamp() }).catch((err) =>
       console.error("No se pudo actualizar lastUsedAt de la API Key:", err)
     );
@@ -124,7 +227,11 @@ export async function POST(request: Request) {
     return NextResponse.json({
       success: true,
       id: docRef.id,
-      agrupadorId: agrupadorId ?? null
+      agrupadorId: agrupadorId ?? null,
+      fecha: fechaRegistro.toISOString(),
+      fechaAjustada,
+      quincena: quincenaLabel,
+      quincenaMotivo
     });
 
   } catch (error) {
