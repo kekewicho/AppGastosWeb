@@ -122,90 +122,106 @@ export async function POST(request: Request) {
     }
 
     // 4. Determinar la fecha de registro (ajuste opcional por capacidad y cierres).
+    // Si cualquier consulta o cálculo opcional falla (p. ej. índice faltante),
+    // se registra el movimiento con la fecha actual para no perder automatizaciones.
     const now = new Date();
-    const userConfigSnap = await db.collection("user_configs").doc(userId).get();
-    const userConfigData = userConfigSnap.exists ? userConfigSnap.data() : undefined;
-    const autoAdvanceEnabled = userConfigData?.webhookAutoAdvanceDate === true;
-    const timeZone = normalizeTimeZone(userConfigData?.webhookTimeZone);
-
     let fechaRegistro = now;
     let fechaAjustada = false;
-    let quincenaLabel = getQuincenaRangeInTimeZone(now, timeZone).label;
+    let quincenaLabel: string | null = null;
     let quincenaMotivo: QuincenaMotivo = "desactivado";
 
-    if (autoAdvanceEnabled) {
-      const ranges = getZonedQuincenaRanges(now, MAX_QUINCENAS_LOOKAHEAD, timeZone);
-      const horizonStart = Timestamp.fromDate(ranges[0].start);
-      const horizonEnd = Timestamp.fromDate(ranges[ranges.length - 1].end);
+    try {
+      const userConfigSnap = await db.collection("user_configs").doc(userId).get();
+      const userConfigData = userConfigSnap.exists ? userConfigSnap.data() : undefined;
+      const autoAdvanceEnabled = userConfigData?.webhookAutoAdvanceDate === true;
+      const timeZone = normalizeTimeZone(userConfigData?.webhookTimeZone);
 
-      const [movimientosSnap, cortesSnap, recurrentesSnap] = await Promise.all([
-        db.collection("movimientos")
-          .where("userId", "==", userId)
-          .where("fecha", ">=", horizonStart)
-          .where("fecha", "<=", horizonEnd)
-          .get(),
-        db.collection("cortes_quincena")
-          .where("userId", "==", userId)
-          .get(),
-        db.collection("movimientos_recurrentes")
-          .where("userId", "==", userId)
-          .get(),
-      ]);
+      quincenaLabel = getQuincenaRangeInTimeZone(now, timeZone).label;
 
-      const movimientos: MovimientoResumen[] = [];
-      for (const docSnap of movimientosSnap.docs) {
-        const data = docSnap.data();
-        const itemTipo = data.tipo;
-        const itemMonto = Number(data.monto);
-        const fechaMs = data.fecha?.toMillis?.();
-        if ((itemTipo !== "ingreso" && itemTipo !== "egreso") || !Number.isFinite(itemMonto) || typeof fechaMs !== "number") {
-          continue;
+      if (autoAdvanceEnabled) {
+        const ranges = getZonedQuincenaRanges(now, MAX_QUINCENAS_LOOKAHEAD, timeZone);
+        const horizonStart = Timestamp.fromDate(ranges[0].start);
+        const horizonEnd = Timestamp.fromDate(ranges[ranges.length - 1].end);
+
+        const [movimientosSnap, cortesSnap, recurrentesSnap] = await Promise.all([
+          db.collection("movimientos")
+            .where("userId", "==", userId)
+            .where("fecha", ">=", horizonStart)
+            .where("fecha", "<=", horizonEnd)
+            // Mismo orden que page.tsx y ahorros/page.tsx para reutilizar el índice (userId ASC, fecha DESC).
+            .orderBy("fecha", "desc")
+            .get(),
+          db.collection("cortes_quincena")
+            .where("userId", "==", userId)
+            .get(),
+          db.collection("movimientos_recurrentes")
+            .where("userId", "==", userId)
+            .get(),
+        ]);
+
+        const movimientos: MovimientoResumen[] = [];
+        for (const docSnap of movimientosSnap.docs) {
+          const data = docSnap.data();
+          const itemTipo = data.tipo;
+          const itemMonto = Number(data.monto);
+          const fechaMs = data.fecha?.toMillis?.();
+          if ((itemTipo !== "ingreso" && itemTipo !== "egreso") || !Number.isFinite(itemMonto) || typeof fechaMs !== "number") {
+            continue;
+          }
+          movimientos.push({
+            monto: itemMonto,
+            tipo: itemTipo,
+            fechaMs,
+            recurrente: data.recurrente === true,
+          });
         }
-        movimientos.push({
-          monto: itemMonto,
-          tipo: itemTipo,
-          fechaMs,
-          recurrente: data.recurrente === true,
+
+        const cortes: CorteResumen[] = [];
+        for (const docSnap of cortesSnap.docs) {
+          const data = docSnap.data();
+          const inicioMs = data.inicio?.toMillis?.();
+          const finMs = data.fin?.toMillis?.();
+          const estado = data.estado;
+          if ((estado !== "cerrada" && estado !== "reabierta") || typeof inicioMs !== "number" || typeof finMs !== "number") {
+            continue;
+          }
+          cortes.push({ inicioMs, finMs, estado });
+        }
+
+        const recurrentes: RecurrenteResumen[] = [];
+        for (const docSnap of recurrentesSnap.docs) {
+          const data = docSnap.data();
+          const itemTipo = data.tipo;
+          const itemMonto = Number(data.monto);
+          if ((itemTipo !== "ingreso" && itemTipo !== "egreso") || !Number.isFinite(itemMonto)) {
+            continue;
+          }
+          recurrentes.push({ monto: itemMonto, tipo: itemTipo });
+        }
+
+        const resolved = resolveWebhookDate({
+          now,
+          timeZone,
+          tipo,
+          monto: montoNum,
+          movimientos,
+          cortes,
+          recurrentes,
         });
+
+        fechaRegistro = resolved.fecha;
+        fechaAjustada = resolved.adjusted;
+        quincenaLabel = resolved.range.label;
+        quincenaMotivo = resolved.motivo;
       }
-
-      const cortes: CorteResumen[] = [];
-      for (const docSnap of cortesSnap.docs) {
-        const data = docSnap.data();
-        const inicioMs = data.inicio?.toMillis?.();
-        const finMs = data.fin?.toMillis?.();
-        const estado = data.estado;
-        if ((estado !== "cerrada" && estado !== "reabierta") || typeof inicioMs !== "number" || typeof finMs !== "number") {
-          continue;
-        }
-        cortes.push({ inicioMs, finMs, estado });
-      }
-
-      const recurrentes: RecurrenteResumen[] = [];
-      for (const docSnap of recurrentesSnap.docs) {
-        const data = docSnap.data();
-        const itemTipo = data.tipo;
-        const itemMonto = Number(data.monto);
-        if ((itemTipo !== "ingreso" && itemTipo !== "egreso") || !Number.isFinite(itemMonto)) {
-          continue;
-        }
-        recurrentes.push({ monto: itemMonto, tipo: itemTipo });
-      }
-
-      const resolved = resolveWebhookDate({
-        now,
-        timeZone,
-        tipo,
-        monto: montoNum,
-        movimientos,
-        cortes,
-        recurrentes,
-      });
-
-      fechaRegistro = resolved.fecha;
-      fechaAjustada = resolved.adjusted;
-      quincenaLabel = resolved.range.label;
-      quincenaMotivo = resolved.motivo;
+    } catch (autoDateError) {
+      console.error(
+        "Error al calcular fecha automática en webhook (se usará fecha actual):",
+        autoDateError
+      );
+      fechaRegistro = now;
+      fechaAjustada = false;
+      quincenaMotivo = "error_fallback";
     }
 
     // 5. Insertar en Firestore.

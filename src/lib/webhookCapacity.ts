@@ -53,7 +53,8 @@ export type QuincenaMotivo =
   | "capacidad"
   | "cerrada"
   | "sin_capacidad_en_horizonte"
-  | "desactivado";
+  | "desactivado"
+  | "error_fallback";
 
 export interface ResolveWebhookDateInput {
   now: Date;
